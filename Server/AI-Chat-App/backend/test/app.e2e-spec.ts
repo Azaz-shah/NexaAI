@@ -23,6 +23,17 @@ describe('AppController (e2e)', () => {
       .expect('Hello World!');
   });
 
+  it('/chat (POST) rejects a missing prompt', () => {
+    return request(app.getHttpServer()).post('/chat').send({}).expect(400);
+  });
+
+  it('/chat (POST) rejects an empty prompt', () => {
+    return request(app.getHttpServer())
+      .post('/chat')
+      .send({ prompt: '   ' })
+      .expect(400);
+  });
+
   afterEach(async () => {
     await app.close();
   });

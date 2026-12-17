@@ -10,6 +10,20 @@ export const chatRequestSchema = z.object({
 
 export type ChatRequest = z.infer<typeof chatRequestSchema>;
 
+/** A document chunk that backed the answer, for citation in the UI. */
+export interface ChatSource {
+  documentId: string;
+  filename: string;
+  /** Zero-based position of the chunk inside its document. */
+  chunkIndex: number;
+  /** Leading characters of the chunk, for previewing the source. */
+  snippet: string;
+  /** Cosine similarity to the prompt, in [-1, 1]. */
+  score: number;
+}
+
 export interface ChatResponse {
   reply: string;
+  /** Empty when nothing relevant was indexed for this prompt. */
+  sources: ChatSource[];
 }

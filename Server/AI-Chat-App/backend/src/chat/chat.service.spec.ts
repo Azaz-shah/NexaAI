@@ -1,24 +1,18 @@
-import {
-  BadGatewayException,
-  ServiceUnavailableException,
-} from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
+import { BadGatewayException } from '@nestjs/common';
+import type { GeminiService } from '../gemini/gemini.service.js';
+import type {
+  RetrievedChunk,
+  RetrievalService,
+} from '../rag/retrieval.service.js';
 
-const { generateContentMock, ApiErrorMock } = vi.hoisted(() => {
-  class ApiErrorMock extends Error {
-    status: number;
-
-    constructor(status: number, message = 'gemini boom') {
-      super(message);
-      this.status = status;
-    }
-  }
-
-  return { generateContentMock: vi.fn(), ApiErrorMock };
-});
+const { generateContentMock } = vi.hoisted(() => ({
+  generateContentMock: vi.fn(),
+}));
 
 vi.mock('@google/genai', () => ({
-  ApiError: ApiErrorMock,
+  ApiError: class ApiErrorMock extends Error {
+    status = 500;
+  },
   GoogleGenAI: class MockGoogleGenAI {
     models = { generateContent: generateContentMock };
   },
@@ -26,8 +20,28 @@ vi.mock('@google/genai', () => ({
 
 const { ChatService } = await import('./chat.service.js');
 
-const configWith = (values: Record<string, string | undefined>) =>
-  ({ get: (key: string) => values[key] }) as unknown as ConfigService;
+const SOURCE: RetrievedChunk = {
+  documentId: 'doc-1',
+  filename: 'handbook.md',
+  chunkIndex: 2,
+  content: 'The deployment pipeline runs on every push to main.',
+  score: 0.87,
+};
+
+const geminiWith = (overrides: Partial<GeminiService> = {}): GeminiService =>
+  ({
+    chatModel: 'gemini-test',
+    getClient: () => ({ models: { generateContent: generateContentMock } }),
+    toHttpException: (error: unknown) =>
+      new BadGatewayException(
+        error instanceof Error ? error.message : 'Gemini failed',
+      ),
+    ...overrides,
+  }) as unknown as GeminiService;
+
+const retrievalWith = (
+  retrieve: RetrievalService['retrieve'],
+): RetrievalService => ({ retrieve }) as unknown as RetrievalService;
 
 describe('ChatService', () => {
   beforeEach(() => {
@@ -37,55 +51,97 @@ describe('ChatService', () => {
   it('sends the prompt to Gemini and returns the reply', async () => {
     generateContentMock.mockResolvedValue({ text: '  Hi there!  ' });
     const service = new ChatService(
-      configWith({ GEMINI_API_KEY: 'test-key', GEMINI_MODEL: 'gemini-test' }),
+      geminiWith(),
+      retrievalWith(vi.fn().mockResolvedValue([])),
     );
 
-    await expect(service.reply('Hello')).resolves.toBe('Hi there!');
+    await expect(service.reply('Hello')).resolves.toEqual({
+      reply: 'Hi there!',
+      sources: [],
+    });
     expect(generateContentMock).toHaveBeenCalledWith(
       expect.objectContaining({ model: 'gemini-test', contents: 'Hello' }),
     );
   });
 
-  it('falls back to the default model when GEMINI_MODEL is not set', async () => {
+  it('uses the plain system prompt when nothing was retrieved', async () => {
     generateContentMock.mockResolvedValue({ text: 'ok' });
-    const service = new ChatService(configWith({ GEMINI_API_KEY: 'test-key' }));
+    const service = new ChatService(
+      geminiWith(),
+      retrievalWith(vi.fn().mockResolvedValue([])),
+    );
 
     await service.reply('Hello');
+    const { config } = generateContentMock.mock.calls[0][0];
+    expect(config.systemInstruction).not.toContain('GROUNDED ANSWERS');
+  });
+
+  it('attaches retrieved context and cites sources when chunks match', async () => {
+    generateContentMock.mockResolvedValue({ text: 'The pipeline docs say…' });
+    const service = new ChatService(
+      geminiWith(),
+      retrievalWith(vi.fn().mockResolvedValue([SOURCE])),
+    );
+
+    const result = await service.reply('How does deploys work?');
+
+    expect(result.sources).toEqual([
+      {
+        documentId: 'doc-1',
+        filename: 'handbook.md',
+        chunkIndex: 2,
+        snippet: SOURCE.content,
+        score: 0.87,
+      },
+    ]);
+
+    const { contents, config } = generateContentMock.mock.calls[0][0];
+    expect(contents).toContain('<context>');
+    expect(contents).toContain('[1] handbook.md (part 3)');
+    expect(contents).toContain(SOURCE.content);
+    expect(contents).toContain('Question: How does deploys work?');
+    expect(config.systemInstruction).toContain('GROUNDED ANSWERS');
+  });
+
+  it('truncates long chunks in the returned snippet', async () => {
+    generateContentMock.mockResolvedValue({ text: 'ok' });
+    const longChunk: RetrievedChunk = {
+      ...SOURCE,
+      content: 'x'.repeat(500),
+    };
+    const service = new ChatService(
+      geminiWith(),
+      retrievalWith(vi.fn().mockResolvedValue([longChunk])),
+    );
+
+    const result = await service.reply('Hello');
+    expect(result.sources[0].snippet).toHaveLength(241); // 240 chars + ellipsis
+    expect(result.sources[0].snippet.endsWith('…')).toBe(true);
+  });
+
+  it('answers without context when retrieval fails', async () => {
+    generateContentMock.mockResolvedValue({ text: 'fallback answer' });
+    const service = new ChatService(
+      geminiWith(),
+      retrievalWith(vi.fn().mockRejectedValue(new Error('db down'))),
+    );
+
+    const result = await service.reply('Hello');
+    expect(result).toEqual({ reply: 'fallback answer', sources: [] });
     expect(generateContentMock).toHaveBeenCalledWith(
-      expect.objectContaining({ model: 'gemini-2.5-flash' })
+      expect.objectContaining({ contents: 'Hello' }),
     );
   });
 
-  it('throws 503 without calling Gemini when the API key is missing', async () => {
-    const service = new ChatService(configWith({}));
-
-    await expect(service.reply('Hello')).rejects.toBeInstanceOf(
-      ServiceUnavailableException,
+  it('propagates client failures without calling Gemini', async () => {
+    const service = new ChatService(
+      geminiWith({
+        getClient: () => {
+          throw new BadGatewayException('GEMINI_API_KEY is not configured.');
+        },
+      }),
+      retrievalWith(vi.fn().mockResolvedValue([])),
     );
-    expect(generateContentMock).not.toHaveBeenCalled();
-  });
-
-  it('maps a rate limit from Gemini to 503', async () => {
-    generateContentMock.mockRejectedValue(new ApiErrorMock(429));
-    const service = new ChatService(configWith({ GEMINI_API_KEY: 'test-key' }));
-
-    await expect(service.reply('Hello')).rejects.toBeInstanceOf(
-      ServiceUnavailableException,
-    );
-  });
-
-  it('maps a rejected API key to 503', async () => {
-    generateContentMock.mockRejectedValue(new ApiErrorMock(403));
-    const service = new ChatService(configWith({ GEMINI_API_KEY: 'test-key' }));
-
-    await expect(service.reply('Hello')).rejects.toBeInstanceOf(
-      ServiceUnavailableException,
-    );
-  });
-
-  it('maps other provider failures to 502', async () => {
-    generateContentMock.mockRejectedValue(new ApiErrorMock(500));
-    const service = new ChatService(configWith({ GEMINI_API_KEY: 'test-key' }));
 
     await expect(service.reply('Hello')).rejects.toBeInstanceOf(
       BadGatewayException,
@@ -94,7 +150,10 @@ describe('ChatService', () => {
 
   it('maps an empty reply to 502', async () => {
     generateContentMock.mockResolvedValue({ text: '   ' });
-    const service = new ChatService(configWith({ GEMINI_API_KEY: 'test-key' }));
+    const service = new ChatService(
+      geminiWith(),
+      retrievalWith(vi.fn().mockResolvedValue([])),
+    );
 
     await expect(service.reply('Hello')).rejects.toBeInstanceOf(
       BadGatewayException,

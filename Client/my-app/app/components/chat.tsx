@@ -5,8 +5,8 @@ import type { ComponentProps, FormEvent, KeyboardEvent } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Components } from "react-markdown";
-
-const API_URL = process.env.NEXT_PUBLIC_CHAT_API_URL ?? "http://localhost:3001";
+import Documents from "./documents";
+import { apiFetch, type Source } from "../lib/api";
 
 type Role = "user" | "assistant";
 
@@ -14,6 +14,8 @@ interface Message {
   id: string;
   role: Role;
   content: string;
+  /** Document chunks that backed this answer, if any. */
+  sources?: Source[];
 }
 
 const SUGGESTIONS = [
@@ -137,10 +139,93 @@ function TypingDots() {
   );
 }
 
+/** One chip per document; the best-scoring chunk represents each document. */
+function uniqueSources(sources: Source[]): Source[] {
+  const byDocument = new Map<string, Source>();
+  for (const source of sources) {
+    if (!byDocument.has(source.documentId)) {
+      byDocument.set(source.documentId, source);
+    }
+  }
+  return [...byDocument.values()];
+}
+
+function Sources({
+  messageId,
+  sources,
+  expandedKey,
+  onToggle,
+}: {
+  messageId: string;
+  sources: Source[];
+  expandedKey: string | null;
+  onToggle: (key: string | null) => void;
+}) {
+  const expanded = sources.find(
+    (source) => `${messageId}:${source.documentId}` === expandedKey,
+  );
+
+  return (
+    <div className="mt-3 border-t border-zinc-200 pt-2.5 dark:border-zinc-800">
+      <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-zinc-400 dark:text-zinc-500">
+        Sources
+      </p>
+      <div className="flex flex-wrap gap-1.5">
+        {uniqueSources(sources).map((source) => {
+          const key = `${messageId}:${source.documentId}`;
+          const isExpanded = expandedKey === key;
+          return (
+            <button
+              key={key}
+              type="button"
+              aria-expanded={isExpanded}
+              onClick={() => onToggle(isExpanded ? null : key)}
+              className={`flex max-w-full items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
+                isExpanded
+                  ? "border-indigo-400 bg-indigo-50 text-indigo-700 dark:border-indigo-500/60 dark:bg-indigo-500/15 dark:text-indigo-300"
+                  : "border-zinc-200 text-zinc-600 hover:border-indigo-300 hover:text-indigo-600 dark:border-zinc-700 dark:text-zinc-400 dark:hover:border-indigo-500/50 dark:hover:text-indigo-300"
+              }`}
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="h-3 w-3 shrink-0"
+                aria-hidden="true"
+              >
+                <path d="M4 5a2 2 0 0 1 2-2h7l5 5v11a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5Z" />
+                <path d="M13 3v5h5" />
+              </svg>
+              <span className="truncate">{source.filename}</span>
+              <span className="shrink-0 text-[10px] opacity-70">
+                {Math.round(source.score * 100)}%
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      {expanded && (
+        <div className="mt-2 rounded-xl border border-zinc-200 bg-zinc-50 p-3 text-xs leading-5 text-zinc-600 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-400">
+          <p className="mb-1 font-medium text-zinc-500 dark:text-zinc-500">
+            {expanded.filename} · part {expanded.chunkIndex + 1} ·{" "}
+            {Math.round(expanded.score * 100)}% match
+          </p>
+          <p className="whitespace-pre-wrap">{expanded.snippet}</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function Chat() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [isSending, setIsSending] = useState(false);
+  const [isLibraryOpen, setIsLibraryOpen] = useState(false);
+  const [expandedSource, setExpandedSource] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -169,29 +254,27 @@ export default function Chat() {
     setIsSending(true);
 
     try {
-      const response = await fetch(`${API_URL}/chat`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt }),
-      });
+      const payload = await apiFetch<{ reply: string; sources?: Source[] }>(
+        "/chat",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt }),
+        },
+      );
 
-      const payload = (await response.json().catch(() => null)) as
-        | { reply?: string; message?: string | string[] }
-        | null;
-
-      if (!response.ok) {
-        const detail = Array.isArray(payload?.message)
-          ? payload.message.join(" ")
-          : payload?.message;
-        throw new Error(detail || `Request failed (${response.status})`);
-      }
-      if (!payload?.reply) {
+      if (!payload.reply) {
         throw new Error("The server returned an empty reply.");
       }
 
       setMessages((current) => [
         ...current,
-        { id: crypto.randomUUID(), role: "assistant", content: payload.reply! },
+        {
+          id: crypto.randomUUID(),
+          role: "assistant",
+          content: payload.reply,
+          sources: payload.sources ?? [],
+        },
       ]);
     } catch (sendError) {
       setError(
@@ -233,20 +316,43 @@ export default function Chat() {
               </p>
             </div>
           </div>
-          {messages.length > 0 && (
+          <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => {
-                setMessages([]);
-                setError(null);
-                setInput("");
-                textareaRef.current?.focus();
-              }}
-              className="rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100"
+              onClick={() => setIsLibraryOpen(true)}
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100"
             >
-              New chat
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="h-3.5 w-3.5"
+                aria-hidden="true"
+              >
+                <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+                <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z" />
+              </svg>
+              Library
             </button>
-          )}
+            {messages.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMessages([]);
+                  setError(null);
+                  setInput("");
+                  setExpandedSource(null);
+                  textareaRef.current?.focus();
+                }}
+                className="rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100"
+              >
+                New chat
+              </button>
+            )}
+          </div>
         </div>
       </header>
 
@@ -295,6 +401,14 @@ export default function Chat() {
                     >
                       {message.content}
                     </ReactMarkdown>
+                    {message.sources && message.sources.length > 0 && (
+                      <Sources
+                        messageId={message.id}
+                        sources={message.sources}
+                        expandedKey={expandedSource}
+                        onToggle={setExpandedSource}
+                      />
+                    )}
                   </div>
                 </div>
               ),
@@ -375,6 +489,23 @@ export default function Chat() {
           </p>
         </form>
       </div>
+
+      {isLibraryOpen && (
+        <>
+          <div
+            className="fixed inset-0 z-40 bg-zinc-950/30 backdrop-blur-[1px]"
+            onClick={() => setIsLibraryOpen(false)}
+            aria-hidden="true"
+          />
+          <aside
+            role="dialog"
+            aria-label="Knowledge base"
+            className="fixed inset-y-0 right-0 z-50 flex w-full max-w-sm flex-col border-l border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-950"
+          >
+            <Documents onClose={() => setIsLibraryOpen(false)} />
+          </aside>
+        </>
+      )}
     </div>
   );
 }

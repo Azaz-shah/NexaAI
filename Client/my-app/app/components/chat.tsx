@@ -6,9 +6,17 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Components } from "react-markdown";
 import Documents from "./documents";
-import { apiFetch, type Source } from "../lib/api";
+import {
+  apiFetch,
+  streamAgentChat,
+  type AgentActivity,
+  type Source,
+} from "../lib/api";
 
 type Role = "user" | "assistant";
+
+/** Which backend path a message takes. */
+type Mode = "chat" | "agent";
 
 interface Message {
   id: string;
@@ -16,6 +24,8 @@ interface Message {
   content: string;
   /** Document chunks that backed this answer, if any. */
   sources?: Source[];
+  /** Agent activity trail, kept for display after the run finishes. */
+  activity?: AgentActivity[];
 }
 
 const SUGGESTIONS = [
@@ -220,6 +230,62 @@ function Sources({
   );
 }
 
+/** Collapsed record of which tools ran while producing an answer. */
+function ActivityTrail({ activity }: { activity: AgentActivity[] }) {
+  const succeeded = activity.filter((entry) => entry.status === "ok").length;
+
+  return (
+    <details className="mt-3 border-t border-zinc-200 pt-2.5 dark:border-zinc-800">
+      <summary className="cursor-pointer text-[11px] font-semibold uppercase tracking-wide text-zinc-400 transition hover:text-zinc-600 dark:text-zinc-500 dark:hover:text-zinc-300">
+        Agent activity · {succeeded}/{activity.length} tools
+      </summary>
+      <div className="mt-2 flex flex-wrap gap-1.5">
+        {activity.map((entry, index) => (
+          <span
+            key={`${entry.tool}-${index}`}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium ${
+              entry.status === "ok"
+                ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-300"
+                : "border-red-200 bg-red-50 text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
+            }`}
+          >
+            {entry.status === "ok" ? (
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="3"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="h-2.5 w-2.5"
+                aria-hidden="true"
+              >
+                <path d="M20 6 9 17l-5-5" />
+              </svg>
+            ) : (
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="3"
+                strokeLinecap="round"
+                className="h-2.5 w-2.5"
+                aria-hidden="true"
+              >
+                <path d="M18 6 6 18M6 6l12 12" />
+              </svg>
+            )}
+            {entry.label}
+            {typeof entry.durationMs === "number" && (
+              <span className="opacity-70">{entry.durationMs}ms</span>
+            )}
+          </span>
+        ))}
+      </div>
+    </details>
+  );
+}
+
 export default function Chat() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
@@ -227,12 +293,18 @@ export default function Chat() {
   const [isLibraryOpen, setIsLibraryOpen] = useState(false);
   const [expandedSource, setExpandedSource] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [mode, setMode] = useState<Mode>("chat");
+  const [agentSteps, setAgentSteps] = useState<string[]>([]);
+  const [agentActivity, setAgentActivity] = useState<AgentActivity[]>([]);
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  // Short-term agent memory key; regenerated on "New chat". Left empty
+  // during prerender — generated lazily on first send (event handler only).
+  const conversationIdRef = useRef<string>("");
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages, isSending]);
+  }, [messages, isSending, agentSteps, agentActivity]);
 
   useEffect(() => {
     const textarea = textareaRef.current;
@@ -254,28 +326,11 @@ export default function Chat() {
     setIsSending(true);
 
     try {
-      const payload = await apiFetch<{ reply: string; sources?: Source[] }>(
-        "/chat",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ prompt }),
-        },
-      );
-
-      if (!payload.reply) {
-        throw new Error("The server returned an empty reply.");
+      if (mode === "agent") {
+        await runAgent(prompt);
+      } else {
+        await runNormalChat(prompt);
       }
-
-      setMessages((current) => [
-        ...current,
-        {
-          id: crypto.randomUUID(),
-          role: "assistant",
-          content: payload.reply,
-          sources: payload.sources ?? [],
-        },
-      ]);
     } catch (sendError) {
       setError(
         sendError instanceof Error
@@ -284,8 +339,91 @@ export default function Chat() {
       );
     } finally {
       setIsSending(false);
+      setAgentSteps([]);
+      setAgentActivity([]);
       textareaRef.current?.focus();
     }
+  }
+
+  /** Normal Chat Mode: unchanged single request/response path. */
+  async function runNormalChat(prompt: string) {
+    const payload = await apiFetch<{ reply: string; sources?: Source[] }>(
+      "/chat",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt }),
+      },
+    );
+
+    if (!payload.reply) {
+      throw new Error("The server returned an empty reply.");
+    }
+
+    setMessages((current) => [
+      ...current,
+      {
+        id: crypto.randomUUID(),
+        role: "assistant",
+        content: payload.reply,
+        sources: payload.sources ?? [],
+      },
+    ]);
+  }
+
+  /**
+   * AI Agent Mode: streams SSE activity (steps + tool status), then the
+   * final answer. The activity trail is attached to the message so it
+   * stays visible after the run.
+   */
+  async function runAgent(prompt: string) {
+    // Generate on first use inside the event path (never during prerender).
+    conversationIdRef.current ||= crypto.randomUUID();
+    const steps: string[] = [];
+    const activity: AgentActivity[] = [];
+
+    await streamAgentChat(
+      { prompt, conversationId: conversationIdRef.current },
+      {
+        onStep: ({ message }) => {
+          steps.push(message);
+          setAgentSteps([...steps]);
+        },
+        onToolStart: (entry) => {
+          activity.push(entry);
+          setAgentActivity([...activity]);
+        },
+        onToolEnd: ({ tool, ok, durationMs }) => {
+          // Update the most recent running entry for this tool.
+          for (let i = activity.length - 1; i >= 0; i--) {
+            if (activity[i].tool === tool && activity[i].status === "running") {
+              activity[i] = {
+                ...activity[i],
+                status: ok ? "ok" : "failed",
+                durationMs,
+              };
+              break;
+            }
+          }
+          setAgentActivity([...activity]);
+        },
+        onDone: ({ reply, sources }) => {
+          setMessages((current) => [
+            ...current,
+            {
+              id: crypto.randomUUID(),
+              role: "assistant",
+              content: reply,
+              sources: sources ?? [],
+              activity: [...activity],
+            },
+          ]);
+        },
+        onError: (message) => {
+          throw new Error(message);
+        },
+      },
+    );
   }
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -317,6 +455,34 @@ export default function Chat() {
             </div>
           </div>
           <div className="flex items-center gap-2">
+            <div
+              role="radiogroup"
+              aria-label="Chat mode"
+              className="flex rounded-lg border border-zinc-200 p-0.5 dark:border-zinc-800"
+            >
+              {(
+                [
+                  ["chat", "Normal Chat"],
+                  ["agent", "AI Agent"],
+                ] as const
+              ).map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  role="radio"
+                  aria-checked={mode === value}
+                  disabled={isSending}
+                  onClick={() => setMode(value)}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition disabled:cursor-not-allowed ${
+                    mode === value
+                      ? "bg-gradient-to-br from-indigo-500 to-violet-600 text-white shadow-sm"
+                      : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-100"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
             <button
               type="button"
               onClick={() => setIsLibraryOpen(true)}
@@ -345,6 +511,10 @@ export default function Chat() {
                   setError(null);
                   setInput("");
                   setExpandedSource(null);
+                  setAgentSteps([]);
+                  setAgentActivity([]);
+                  // Fresh short-term memory for the new conversation.
+                  conversationIdRef.current = crypto.randomUUID();
                   textareaRef.current?.focus();
                 }}
                 className="rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100"
@@ -401,6 +571,9 @@ export default function Chat() {
                     >
                       {message.content}
                     </ReactMarkdown>
+                    {message.activity && message.activity.length > 0 && (
+                      <ActivityTrail activity={message.activity} />
+                    )}
                     {message.sources && message.sources.length > 0 && (
                       <Sources
                         messageId={message.id}
@@ -415,7 +588,86 @@ export default function Chat() {
             )
           )}
 
-          {isSending && (
+          {isSending && mode === "agent" && (
+            <div className="flex gap-3" aria-live="polite">
+              <BrandMark className="mt-0.5 h-8 w-8 shrink-0 rounded-lg" />
+              <div className="min-w-0 flex-1 rounded-2xl rounded-tl-md border border-zinc-200 bg-white px-4 py-3 text-sm shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
+                <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-zinc-400 dark:text-zinc-500">
+                  Agent activity
+                </p>
+                <ul className="space-y-1.5">
+                  {agentSteps.map((step, index) => (
+                    <li
+                      key={`${index}-${step}`}
+                      className="flex items-center gap-2 text-xs leading-5 text-zinc-600 dark:text-zinc-400"
+                    >
+                      <span
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-indigo-400"
+                        aria-hidden="true"
+                      />
+                      {step}
+                    </li>
+                  ))}
+                </ul>
+                {agentActivity.length > 0 && (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {agentActivity.map((entry, index) => (
+                      <span
+                        key={`${entry.tool}-${index}`}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium ${
+                          entry.status === "running"
+                            ? "border-indigo-300 bg-indigo-50 text-indigo-600 dark:border-indigo-500/50 dark:bg-indigo-500/15 dark:text-indigo-300"
+                            : entry.status === "ok"
+                              ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-300"
+                              : "border-red-200 bg-red-50 text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
+                        }`}
+                      >
+                        {entry.status === "running" ? (
+                          <span
+                            className="h-2.5 w-2.5 animate-spin rounded-full border-2 border-indigo-300 border-t-indigo-600"
+                            aria-hidden="true"
+                          />
+                        ) : entry.status === "ok" ? (
+                          <svg
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="3"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            className="h-2.5 w-2.5"
+                            aria-hidden="true"
+                          >
+                            <path d="M20 6 9 17l-5-5" />
+                          </svg>
+                        ) : (
+                          <svg
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="3"
+                            strokeLinecap="round"
+                            className="h-2.5 w-2.5"
+                            aria-hidden="true"
+                          >
+                            <path d="M18 6 6 18M6 6l12 12" />
+                          </svg>
+                        )}
+                        {entry.label}
+                        {typeof entry.durationMs === "number" && (
+                          <span className="opacity-70">
+                            {entry.durationMs}ms
+                          </span>
+                        )}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {isSending && mode === "chat" && (
             <div className="flex gap-3" aria-live="polite">
               <BrandMark className="mt-0.5 h-8 w-8 shrink-0 rounded-lg" />
               <div className="rounded-2xl rounded-tl-md border border-zinc-200 bg-white px-4 py-2 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
@@ -458,7 +710,11 @@ export default function Chat() {
               rows={1}
               maxLength={8000}
               autoFocus
-              placeholder="Message Nexa AI…"
+              placeholder={
+                mode === "agent"
+                  ? "Give the agent a task…"
+                  : "Message Nexa AI…"
+              }
               aria-label="Message"
               className="max-h-48 flex-1 resize-none bg-transparent px-2 py-2 text-sm leading-6 outline-none placeholder:text-zinc-400 dark:placeholder:text-zinc-500"
             />

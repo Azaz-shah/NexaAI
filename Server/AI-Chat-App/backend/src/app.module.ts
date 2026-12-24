@@ -10,6 +10,7 @@ import { AppService } from './app.service.js';
 import { ChatModule } from './chat/chat.module.js';
 import { GeminiModule } from './gemini/gemini.module.js';
 import { RagModule } from './rag/rag.module.js';
+import { AgentsModule } from './agents/agents.module.js';
 
 // src/app.module.ts and dist/app.module.js both sit one level below the
 // project root, where the drizzle/ migrations folder lives.
@@ -32,6 +33,7 @@ const MIGRATIONS_FOLDER = join(import.meta.dirname, '..', 'drizzle');
     GeminiModule,
     ChatModule,
     RagModule,
+    AgentsModule,
   ],
   controllers: [AppController],
   providers: [
